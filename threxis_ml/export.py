@@ -36,16 +36,62 @@ def _need(ns: dict, *names):
         raise RuntimeError(f"notebook variables missing (run all cells first): {miss}")
 
 
-def export(ns: dict, out_dir: str, n_golden_per_group: int = 8) -> dict:
+VARIANTS = ("deployment_P", "strict_U")
+
+# Counts printed in the report (Table VIII) for the strict pipeline. Used only to CHECK a reproduction.
+REPORT_COUNTS = {"known_correct": 165, "known_rejected": 24, "known_wrong_family": 13, "known_missed_stage1": 3,
+                 "unseen_unknown": 94, "unseen_missed_stage1": 94, "unseen_known_label": 197,
+                 "goodware_correct": 129, "goodware_flagged": 2}
+
+
+def reproduce_strict(ns: dict, b: dict) -> dict:
+    """Re-run the strict-pipeline test set (K_test + original test partition) through bundle `b` and compare with the
+    notebook's own cell-24 output `out`. Raises if any prediction differs; reports (does not hide) report-count diffs."""
+    _need(ns, "pipe_test", "out", "predict_samples", "feat_cols")
+    out, X = ns["out"], ns["pipe_test"][list(ns["feat_cols"])]
+    got = ns["predict_samples"](X, bundle=b)
+    lab_bad = int((got["label"].values != out["final"].values).sum())
+    pdiff = float(np.max(np.abs(got["ransomware_prob"].values - out["ransomware_prob"].values)))
+    if lab_bad or pdiff > 1e-9:
+        raise RuntimeError(f"strict bundle does NOT reproduce notebook cell 24: {lab_bad} label mismatches, max |dp|={pdiff:.3g}")
+    unk, gw = "Unknown / new family", "Goodware"
+    kn, un, gd = (out[out.group_type == t] for t in ("known ransomware", "unseen ransomware", "goodware"))
+    counts = {"known_correct": int((kn["final"] == kn["fam_name"]).sum()), "known_rejected": int((kn["final"] == unk).sum()),
+              "known_wrong_family": int(((kn["final"] != kn["fam_name"]) & ~kn["final"].isin([unk, gw])).sum()),
+              "known_missed_stage1": int((kn["final"] == gw).sum()), "unseen_unknown": int((un["final"] == unk).sum()),
+              "unseen_missed_stage1": int((un["final"] == gw).sum()), "unseen_known_label": int((~un["final"].isin([unk, gw])).sum()),
+              "goodware_correct": int((gd["final"] == gw).sum()), "goodware_flagged": int((gd["final"] != gw).sum())}
+    diffs = {k: {"got": counts[k], "report": REPORT_COUNTS[k]} for k in counts if counts[k] != REPORT_COUNTS[k]}
+    return {"n_rows": int(len(out)), "label_mismatches": lab_bad, "max_abs_prob_diff": pdiff, "counts": counts,
+            "report_counts": REPORT_COUNTS, "matches_report": not diffs, "diffs": diffs}
+
+
+def export(ns: dict, out_dir: str, n_golden_per_group: int = 8, variant: str = "deployment_P") -> dict:
+    """variant="deployment_P" (default, unchanged behaviour): the cell-27 bundle (pooled-P detector refit on ALL rows).
+    variant="strict_U": same family models + threshold, but the Stage-1 detector is the strictly evaluated U detector
+    (`det`, cell 24, fit on dev_U only). Nothing is retrained; `det` is read from the notebook namespace."""
+    if variant not in VARIANTS:
+        raise ValueError(f"variant must be one of {VARIANTS}")
     _need(ns, "bundle", "feat_cols", "df", "K_test", "test_U", "RESULTS", "RS", "THR1", "final",
           "resP", "resU", "S2_MODEL", "REJECT_RULE", "predict_all", "apply_rule", "knn_dist", "predict_samples")
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
-    b, feat_cols = ns["bundle"], list(ns["feat_cols"])
+    feat_cols = list(ns["feat_cols"])
+    repro = None
+    if variant == "strict_U":
+        _need(ns, "det", "SoftVote", "BIN", "pipe_test", "out")
+        import joblib
+        b = {**ns["bundle"], "detector": ns["SoftVote"](ns["det"], ns["BIN"])}
+        bundle_name = "ransomware_pipeline_strict.joblib"
+        joblib.dump(b, out / bundle_name)
+        repro = reproduce_strict(ns, b)
+    else:
+        b = ns["bundle"]
+        bundle_name = "ransomware_pipeline.joblib"
+        src_joblib = Path(ns["RESULTS"]) / bundle_name
+        if not src_joblib.is_file():
+            raise RuntimeError(f"{src_joblib} not found; run the deployment-bundle cell first")
+        shutil.copy2(src_joblib, out / bundle_name)
     assert list(b["feature_columns"]) == feat_cols, "bundle feature order != notebook feat_cols"
-    src_joblib = Path(ns["RESULTS"]) / "ransomware_pipeline.joblib"
-    if not src_joblib.is_file():
-        raise RuntimeError(f"{src_joblib} not found; run the deployment-bundle cell first")
-    shutil.copy2(src_joblib, out / "ransomware_pipeline.joblib")
     rule = b["rejection_rule"]; thr = b["rejection_thresholds"][rule]
     if isinstance(thr, tuple):
         raise RuntimeError("frozen rule is the combined rule; extend the exporter before deploying it")
@@ -76,7 +122,7 @@ def export(ns: dict, out_dir: str, n_golden_per_group: int = 8) -> dict:
     dist = ns["knn_dist"](b["nn_reference"], Xg.values)
     fl = ns["apply_rule"](rule, Pm, dist, b["rejection_thresholds"])
     fam = b["family_names"][Pm[b["stage2_model"]].argmax(1)]
-    ref = ns["predict_samples"](Xg)  # the notebook's own end-to-end function
+    ref = ns["predict_samples"](Xg, bundle=b)  # the notebook's own end-to-end function, on the bundle being exported
     m = rule.replace(" conf", "")
     cases = []
     for k in range(len(g)):
@@ -86,8 +132,11 @@ def export(ns: dict, out_dir: str, n_golden_per_group: int = 8) -> dict:
     inp = g[["ID"] + feat_cols].copy()
     inp.to_csv(out / "golden_inputs.csv", index=False)
     (out / "golden_expected.json").write_text(json.dumps({
-        "note": "generated by the notebook's own functions from the deployed bundle. The detector was refit on ALL rows, "
-                "so these cases test reproducibility of the artifact, not generalisation.", "cases": cases}, indent=1),
+        "variant": variant,
+        "note": ("generated by the notebook's own functions from the exported bundle. " +
+                 ("These rows are HELD OUT for every model in the bundle (K_test + original test partition)." if variant == "strict_U"
+                  else "The detector was refit on ALL rows, so these cases test reproducibility of the artifact, not generalisation.")),
+        "cases": cases}, indent=1),
         encoding="utf-8")
 
     # ---- research metrics (verbatim from the notebook's `final` dict)
@@ -100,7 +149,7 @@ def export(ns: dict, out_dir: str, n_golden_per_group: int = 8) -> dict:
         shutil.copy2(sp, out / "split_ids.json")
 
     # ---- manifest
-    digest = _sha(out / "ransomware_pipeline.joblib")
+    digest = _sha(out / bundle_name)
     import sklearn
     libs = {"python": platform.python_version(), "scikit-learn": sklearn.__version__, "numpy": np.__version__,
             "pandas": pd.__version__}
@@ -111,15 +160,20 @@ def export(ns: dict, out_dir: str, n_golden_per_group: int = 8) -> dict:
             pass
     manifest = {
         "manifest_version": 1, "model_id": f"threxis-{digest[:12]}", "created_utc": datetime.now(timezone.utc).isoformat(),
-        "bundle_file": "ransomware_pipeline.joblib", "bundle_sha256": digest,
+        "variant": variant, "bundle_file": bundle_name, "bundle_sha256": digest,
         "feature_schema_version": "fs-1", "n_features": len(feat_cols),
         "dataset_sha256": ns.get("DATA_SHA256"), "dataset_rows_clean": int(len(ns["df"])),
         "stage1_threshold": float(b["stage1_threshold"]),
-        "stage1_detector": {"model": ns["resP"]["selected"], "experiment": "P (pooled 40 families)",
-                            "fit_data": "ALL cleaned rows (refit for deployment)",
-                            "evaluated_as_deployed": False,
-                            "note": "The strict end-to-end evaluation used the U-experiment detector "
-                                    f"({ns['resU']['selected']}, fit on dev_U). Reported U / pipeline metrics do NOT describe this detector."},
+        "stage1_detector": ({
+            "model": ns["resU"]["selected"], "experiment": "U (strict unseen families)", "fit_data": "dev_U (excludes K_test and families 26-40)",
+            "evaluated_as_deployed": True, "reference_metrics_key": "binary_strict_U",
+            "note": "Identical to the detector evaluated end to end in notebook cell 24; report Tables IV/VIII describe this detector."}
+            if variant == "strict_U" else {
+            "model": ns["resP"]["selected"], "experiment": "P (pooled 40 families)", "fit_data": "ALL cleaned rows (refit for deployment)",
+            "evaluated_as_deployed": False, "reference_metrics_key": "binary_pooled_P",
+            "note": "The strict end-to-end evaluation used the U-experiment detector "
+                    f"({ns['resU']['selected']}, fit on dev_U). Reported U / pipeline metrics do NOT describe this detector."}),
+        "strict_reproduction": repro,
         "stage2_model": b["stage2_model"], "stage2_fit_data": "K_fit", "family_names": [str(x) for x in b["family_names"]],
         "class_indices": [int(x) for x in b["classes"]],
         "rejection_rule": rule, "rejection_threshold": float(thr), "rejection_threshold_repr": repr(float(thr)),
